@@ -197,6 +197,8 @@ void* response_process(void *arg) {
                 case TypeRead:
                 case TypeWrite:
                 case TypeUnmap:
+                case TypeSync:
+                case TypePing:
                         LOG_ERROR("Wrong type for response %d of seq %d",
                                         resp->Type, resp->Seq);
                         continue;
@@ -319,8 +321,8 @@ int new_seq(struct lh_client_conn *conn) {
         return __sync_fetch_and_add(&conn->seq, 1);
 }
 
-int process_request(struct lh_client_conn *conn, void *buf, size_t count, off_t offset,
-                uint32_t type) {
+static int process_request_with_resp_size(struct lh_client_conn *conn, void *buf, size_t count,
+                off_t offset, uint32_t type, uint32_t *resp_size) {
         struct Message *req = malloc(sizeof(struct Message));
         int rc = 0;
 
@@ -328,6 +330,7 @@ int process_request(struct lh_client_conn *conn, void *buf, size_t count, off_t 
         if (conn->state != CLIENT_CONN_STATE_OPEN) {
                 LOG_ERROR("Cannot queue in more request. Connection is not open");
                 pthread_mutex_unlock(&conn->mutex);
+                free(req);
                 return -EFAULT;
         }
         pthread_mutex_unlock(&conn->mutex);
@@ -338,7 +341,8 @@ int process_request(struct lh_client_conn *conn, void *buf, size_t count, off_t 
                 return -EINVAL;
         }
 
-        if (type != TypeRead && type != TypeWrite && type != TypeUnmap) {
+        if (type != TypeRead && type != TypeWrite && type != TypeUnmap &&
+                        type != TypeSync && type != TypePing) {
                 LOG_ERROR("BUG: Invalid type for process_request %d", type);
                 rc = -EFAULT;
                 goto free;
@@ -380,9 +384,10 @@ int process_request(struct lh_client_conn *conn, void *buf, size_t count, off_t 
 
         if (req->Type == TypeError) {
                 rc = -EFAULT;
-        }
-        if (req->Type == TypeENOSPC) {
+        } else if (req->Type == TypeENOSPC) {
                 rc = -ENOSPC;
+        } else if (resp_size != NULL) {
+                *resp_size = req->Size;
         }
 out:
         pthread_mutex_unlock(&req->mutex);
@@ -391,6 +396,11 @@ out:
 free:
         free(req);
         return rc;
+}
+
+int process_request(struct lh_client_conn *conn, void *buf, size_t count, off_t offset,
+                uint32_t type) {
+        return process_request_with_resp_size(conn, buf, count, offset, type, NULL);
 }
 
 int lh_client_read_at(struct lh_client_conn *conn, void *buf, size_t count, off_t offset) {
@@ -403,6 +413,19 @@ int lh_client_write_at(struct lh_client_conn *conn, void *buf, size_t count, off
 
 int lh_client_unmap(struct lh_client_conn *conn, void *buf, size_t count, off_t offset) {
         return process_request(conn, buf, count, offset, TypeUnmap);
+}
+
+int lh_client_sync(struct lh_client_conn *conn) {
+        return process_request(conn, NULL, 0, 0, TypeSync);
+}
+
+int lh_client_ping(struct lh_client_conn *conn, uint32_t *caps) {
+        uint32_t resp_size = 0;
+        int rc = process_request_with_resp_size(conn, NULL, 0, 0, TypePing, &resp_size);
+        if (rc == 0 && caps != NULL) {
+                *caps = resp_size;
+        }
+        return rc;
 }
 
 int lh_client_open_conn(struct lh_client_conn *conn, char *socket_path) {
